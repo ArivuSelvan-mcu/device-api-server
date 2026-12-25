@@ -76,7 +76,7 @@ def get_db():
 def current_time():
     return datetime.now(
         ZoneInfo("Asia/Kolkata")
-    ).isoformat(timespec="seconds")
+    ).strftime("%Y-%m-%d %I:%M:%S %p")
 
 
 def hash_value(value):
@@ -525,7 +525,7 @@ def register_device():
         }), 400
 
     token = secrets.token_urlsafe(32)
-    stamp = current_()
+    stamp = current_time()
 
     try:
 
