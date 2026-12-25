@@ -8,8 +8,7 @@ import hashlib
 import secrets
 import sqlite3
 
-from datetime import datetime
-from zoneinfo import ZoneInfo
+from datetime import datetime, timezone, timedelta
 from functools import wraps
 from contextlib import closing
 
@@ -74,7 +73,7 @@ def get_db():
 
 
 def current_time():
-    return datetime.isoformat(timespec="seconds")
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
 def hash_value(value):
