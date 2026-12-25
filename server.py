@@ -73,7 +73,7 @@ def get_db():
     return conn
 
 
-def current_time():
+def _time():
     return datetime.now(
         ZoneInfo("Asia/Kolkata")
     ).strftime("%Y-%m-%d %I:%M:%S %p")
@@ -525,7 +525,7 @@ def register_device():
         }), 400
 
     token = secrets.token_urlsafe(32)
-    stamp = current_time()
+    stamp = _time()
 
     try:
 
@@ -688,7 +688,7 @@ def reveal_device_token(device_id):
 def rotate_device_token(device_id):
 
     token = secrets.token_urlsafe(32)
-    stamp = current_()
+    stamp = current_time()
 
     with closing(get_db()) as conn:
         with conn:
@@ -739,7 +739,7 @@ def receive_device_data(device_id):
             "message": "Empty request body."
         }), 400
 
-    stamp = current_()
+    stamp = current_time()
 
     with closing(get_db()) as conn:
         with conn:
