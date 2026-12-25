@@ -8,7 +8,8 @@ import hashlib
 import secrets
 import sqlite3
 
-from datetime import datetime, timezone, timedelta
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from functools import wraps
 from contextlib import closing
 
@@ -73,7 +74,9 @@ def get_db():
 
 
 def current_time():
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(
+        ZoneInfo("Asia/Kolkata")
+    ).isoformat(timespec="seconds")
 
 
 def hash_value(value):
@@ -522,7 +525,7 @@ def register_device():
         }), 400
 
     token = secrets.token_urlsafe(32)
-    timestamp = current_time()
+    stamp = current_()
 
     try:
 
@@ -541,8 +544,8 @@ def register_device():
                 """, (
                     device_id,
                     hash_value(token),
-                    timestamp,
-                    timestamp,
+                    stamp,
+                    stamp,
                     encrypt_value(token)
                 ))
 
@@ -685,7 +688,7 @@ def reveal_device_token(device_id):
 def rotate_device_token(device_id):
 
     token = secrets.token_urlsafe(32)
-    timestamp = current_time()
+    stamp = current_()
 
     with closing(get_db()) as conn:
         with conn:
@@ -700,7 +703,7 @@ def rotate_device_token(device_id):
             """, (
                 hash_value(token),
                 encrypt_value(token),
-                timestamp,
+                stamp,
                 device_id
             ))
 
@@ -736,7 +739,7 @@ def receive_device_data(device_id):
             "message": "Empty request body."
         }), 400
 
-    timestamp = current_time()
+    stamp = current_()
 
     with closing(get_db()) as conn:
         with conn:
@@ -753,7 +756,7 @@ def receive_device_data(device_id):
                 device_id,
                 message,
                 request.content_type,
-                timestamp
+                stamp
             ))
 
     return jsonify({
@@ -761,7 +764,7 @@ def receive_device_data(device_id):
         "message": "Device data received successfully.",
         "id": cursor.lastrowid,
         "device_id": device_id,
-        "received_at": timestamp
+        "received_at": stamp
     }), 201
 
 
