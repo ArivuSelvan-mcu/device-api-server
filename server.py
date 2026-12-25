@@ -74,9 +74,7 @@ def get_db():
 
 
 def current_time():
-    return datetime.now(
-        ZoneInfo("Asia/Kolkata")
-    ).isoformat(timespec="seconds")
+    return datetime.isoformat(timespec="seconds")
 
 
 def hash_value(value):
