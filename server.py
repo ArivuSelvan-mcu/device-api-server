@@ -3,8 +3,11 @@ import os
 import re
 import json
 import hmac
-import sqlite3
+import base64
+import hashlib
 import secrets
+import sqlite3
+
 from datetime import datetime, timezone
 from functools import wraps
 
@@ -13,21 +16,41 @@ from flask import (
     url_for, render_template_string
 )
 from werkzeug.security import generate_password_hash, check_password_hash
+from cryptography.fernet import Fernet, InvalidToken
 
 app = Flask(__name__)
-app.secret_key = os.environ.get("SECRET_KEY", "")
 
-if not app.secret_key:
-    raise RuntimeError("Set SECRET_KEY in Render for session security.")
+# ==================================================
+# CONFIGURATION
+# ==================================================
 
+SECRET_KEY = os.environ.get("SECRET_KEY", "")
 DB_PATH = os.environ.get("DB_PATH", "/tmp/devices.db")
 
+if not SECRET_KEY:
+    raise RuntimeError("SECRET_KEY is required in Render.")
 
-# --------------------------------------------------
+app.secret_key = SECRET_KEY
+
+# Derive encryption key from SECRET_KEY.
+# Keep SECRET_KEY unchanged or encrypted credentials cannot be decrypted.
+derived = hashlib.pbkdf2_hmac(
+    "sha256",
+    SECRET_KEY.encode(),
+    b"device-api-credentials-v1",
+    200000,
+    dklen=32
+)
+
+FERNET_KEY = base64.urlsafe_b64encode(derived)
+cipher = Fernet(FERNET_KEY)
+
+
+# ==================================================
 # DATABASE
-# --------------------------------------------------
+# ==================================================
 
-def db():
+def get_db():
     folder = os.path.dirname(DB_PATH)
     if folder:
         os.makedirs(folder, exist_ok=True)
@@ -38,17 +61,47 @@ def db():
     return conn
 
 
-def now():
+def current_time():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def hash_secret(value):
-    import hashlib
+def hash_value(value):
     return hashlib.sha256(value.encode()).hexdigest()
 
 
+def encrypt_value(value):
+    return cipher.encrypt(value.encode()).decode()
+
+
+def decrypt_value(value):
+    if not value:
+        return None
+    try:
+        return cipher.decrypt(value.encode()).decode()
+    except (InvalidToken, ValueError):
+        return None
+
+
+def get_setting(key):
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT value FROM settings WHERE key=?", (key,)
+        ).fetchone()
+    return row["value"] if row else None
+
+
+def set_setting(key, value):
+    with get_db() as conn:
+        conn.execute("""
+            INSERT INTO settings(key, value)
+            VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value
+        """, (key, value))
+
+
 def init_db():
-    with db() as conn:
+    with get_db() as conn:
+
         conn.execute("""
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
@@ -65,6 +118,25 @@ def init_db():
             )
         """)
 
+        # Add encrypted token column to an existing database.
+        columns = [
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(devices)").fetchall()
+        ]
+
+        if "token_enc" not in columns:
+            conn.execute("ALTER TABLE devices ADD COLUMN token_enc TEXT")
+
+        if "token_updated_at" not in columns:
+            conn.execute(
+                "ALTER TABLE devices ADD COLUMN token_updated_at TEXT"
+            )
+            conn.execute("""
+                UPDATE devices
+                SET token_updated_at=registered_at
+                WHERE token_updated_at IS NULL
+            """)
+
         conn.execute("""
             CREATE TABLE IF NOT EXISTS device_messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -72,7 +144,8 @@ def init_db():
                 message TEXT NOT NULL,
                 content_type TEXT,
                 received_at TEXT NOT NULL,
-                FOREIGN KEY(device_id) REFERENCES devices(device_id)
+                FOREIGN KEY(device_id)
+                    REFERENCES devices(device_id)
             )
         """)
 
@@ -90,58 +163,58 @@ def init_db():
             ON device_messages(device_id, id)
         """)
 
-        # Initial admin setup: environment variables are needed only
-        # when creating the database for the first time.
-        exists = conn.execute(
-            "SELECT value FROM settings WHERE key='admin_username'"
-        ).fetchone()
+        # Initial admin setup. Existing installations retain their
+        # existing password and API-key hash.
+        username = conn.execute("""
+            SELECT value FROM settings WHERE key='admin_username'
+        """).fetchone()
 
-        if not exists:
-            username = os.environ.get("ADMIN_USERNAME", "")
-            password = os.environ.get("ADMIN_PASSWORD", "")
-            api_key = os.environ.get("ADMIN_API_KEY", "")
+        if not username:
+            initial_username = os.environ.get("ADMIN_USERNAME", "")
+            initial_password = os.environ.get("ADMIN_PASSWORD", "")
+            initial_api_key = os.environ.get("ADMIN_API_KEY", "")
 
-            if not username or not password or not api_key:
+            if not all([initial_username, initial_password, initial_api_key]):
                 raise RuntimeError(
-                    "First setup requires ADMIN_USERNAME, "
+                    "First database setup requires ADMIN_USERNAME, "
                     "ADMIN_PASSWORD and ADMIN_API_KEY in Render."
                 )
 
-            values = {
-                "admin_username": username,
-                "admin_password_hash": generate_password_hash(password),
-                "admin_api_key_hash": hash_secret(api_key)
-            }
+            conn.execute(
+                "INSERT INTO settings VALUES (?,?)",
+                ("admin_username", initial_username)
+            )
+            conn.execute(
+                "INSERT INTO settings VALUES (?,?)",
+                ("admin_password_hash",
+                 generate_password_hash(initial_password))
+            )
+            conn.execute(
+                "INSERT INTO settings VALUES (?,?)",
+                ("admin_api_key_hash", hash_value(initial_api_key))
+            )
+            conn.execute(
+                "INSERT INTO settings VALUES (?,?)",
+                ("admin_api_key_enc", encrypt_value(initial_api_key))
+            )
 
-            for key, value in values.items():
-                conn.execute(
-                    "INSERT INTO settings(key,value) VALUES(?,?)",
-                    (key, value)
-                )
+        # Migrate an existing API key only if the environment still
+        # supplies the original key and its hash matches.
+        old_key = os.environ.get("ADMIN_API_KEY", "")
+        old_hash = get_setting("admin_api_key_hash")
+        old_enc = get_setting("admin_api_key_enc")
 
-
-def get_setting(key):
-    with db() as conn:
-        row = conn.execute(
-            "SELECT value FROM settings WHERE key=?", (key,)
-        ).fetchone()
-    return row["value"] if row else None
-
-
-def set_setting(key, value):
-    with db() as conn:
-        conn.execute("""
-            INSERT INTO settings(key,value) VALUES(?,?)
-            ON CONFLICT(key) DO UPDATE SET value=excluded.value
-        """, (key, value))
+        if old_key and old_hash and not old_enc:
+            if hmac.compare_digest(hash_value(old_key), old_hash):
+                set_setting("admin_api_key_enc", encrypt_value(old_key))
 
 
 init_db()
 
 
-# --------------------------------------------------
+# ==================================================
 # AUTHENTICATION
-# --------------------------------------------------
+# ==================================================
 
 def admin_login_required(func):
     @wraps(func)
@@ -149,7 +222,7 @@ def admin_login_required(func):
         if not session.get("logged_in"):
             return jsonify({
                 "status": False,
-                "message": "Login required."
+                "message": "Dashboard login required."
             }), 401
         return func(*args, **kwargs)
     return wrapper
@@ -162,7 +235,7 @@ def admin_key_required(func):
         expected = get_setting("admin_api_key_hash") or ""
 
         if not supplied or not hmac.compare_digest(
-            hash_secret(supplied), expected
+            hash_value(supplied), expected
         ):
             return jsonify({
                 "status": False,
@@ -178,20 +251,19 @@ def device_token_required(func):
     def wrapper(device_id, *args, **kwargs):
         supplied = request.headers.get("X-Device-Token", "")
 
-        with db() as conn:
-            row = conn.execute(
-                "SELECT token_hash FROM devices WHERE device_id=?",
-                (device_id,)
-            ).fetchone()
+        with get_db() as conn:
+            device = conn.execute("""
+                SELECT token_hash FROM devices WHERE device_id=?
+            """, (device_id,)).fetchone()
 
-        if not row:
+        if not device:
             return jsonify({
                 "status": False,
-                "message": "Device not registered."
+                "message": "Device is not registered."
             }), 404
 
         if not supplied or not hmac.compare_digest(
-            hash_secret(supplied), row["token_hash"]
+            hash_value(supplied), device["token_hash"]
         ):
             return jsonify({
                 "status": False,
@@ -205,6 +277,7 @@ def device_token_required(func):
 def read_message():
     if request.is_json:
         data = request.get_json(silent=True)
+
         if data is None:
             return None
 
@@ -217,9 +290,9 @@ def read_message():
     return request.get_data(as_text=True) or None
 
 
-# --------------------------------------------------
+# ==================================================
 # HOME
-# --------------------------------------------------
+# ==================================================
 
 @app.route("/")
 def home():
@@ -230,22 +303,22 @@ def home():
     })
 
 
-# --------------------------------------------------
-# LOGIN AND LOGOUT
-# --------------------------------------------------
+# ==================================================
+# LOGIN
+# ==================================================
 
 LOGIN_HTML = """
 <!DOCTYPE html>
 <html>
 <head>
-<title>Admin Login</title>
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Device Management Login</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
 body{font-family:Arial;background:#f1f5f9;display:grid;
 place-items:center;min-height:100vh;margin:0}
 .box{background:white;padding:30px;border-radius:12px;
 width:min(340px,85vw);box-shadow:0 4px 20px #0001}
-input,button{width:100%;box-sizing:border-box;padding:12px;
+input,button{box-sizing:border-box;width:100%;padding:12px;
 margin-top:12px;border-radius:6px}
 input{border:1px solid #cbd5e1}
 button{background:#2563eb;color:white;border:0;cursor:pointer}
@@ -257,9 +330,8 @@ button{background:#2563eb;color:white;border:0;cursor:pointer}
 <h2>Device Management</h2>
 <p>Administrator Login</p>
 {% if error %}<p class="error">{{error}}</p>{% endif %}
-<input name="username" placeholder="Admin username" required>
-<input name="password" type="password"
-placeholder="Admin password" required>
+<input name="username" placeholder="Username" required>
+<input name="password" type="password" placeholder="Password" required>
 <button type="submit">Login</button>
 </form>
 </body>
@@ -274,13 +346,13 @@ def login():
         password = request.form.get("password", "")
 
         stored_username = get_setting("admin_username")
-        stored_password = get_setting("admin_password_hash")
+        stored_hash = get_setting("admin_password_hash")
 
         if (
             stored_username
+            and stored_hash
             and hmac.compare_digest(username, stored_username)
-            and stored_password
-            and check_password_hash(stored_password, password)
+            and check_password_hash(stored_hash, password)
         ):
             session.clear()
             session["logged_in"] = True
@@ -300,9 +372,9 @@ def logout():
     return redirect(url_for("login"))
 
 
-# --------------------------------------------------
+# ==================================================
 # DASHBOARD
-# --------------------------------------------------
+# ==================================================
 
 @app.route("/dashboard")
 def dashboard():
@@ -311,9 +383,9 @@ def dashboard():
     return render_template_string(DASHBOARD_HTML)
 
 
-# --------------------------------------------------
-# REGISTER DEVICE
-# --------------------------------------------------
+# ==================================================
+# DEVICE REGISTRATION
+# ==================================================
 
 @app.route("/api/register-device", methods=["POST"])
 @admin_key_required
@@ -328,19 +400,26 @@ def register_device():
         }), 400
 
     token = secrets.token_urlsafe(32)
-    timestamp = now()
+    timestamp = current_time()
 
     try:
-        with db() as conn:
+        with get_db() as conn:
             conn.execute("""
                 INSERT INTO devices(
-                    device_id, token_hash, registered_at, token_updated_at
-                ) VALUES(?,?,?,?)
-            """, (device_id, hash_secret(token), timestamp, timestamp))
+                    device_id, token_hash, registered_at,
+                    token_updated_at, token_enc
+                ) VALUES(?,?,?,?,?)
+            """, (
+                device_id,
+                hash_value(token),
+                timestamp,
+                timestamp,
+                encrypt_value(token)
+            ))
     except sqlite3.IntegrityError:
         return jsonify({
             "status": False,
-            "message": "Device already registered.",
+            "message": "Device ID already registered.",
             "device_id": device_id
         }), 409
 
@@ -349,19 +428,18 @@ def register_device():
         "message": "Device registered successfully.",
         "device_id": device_id,
         "data_url": f"/{device_id}/data",
-        "device_token": token,
-        "note": "Save this token. It will not be shown again."
+        "device_token": token
     }), 201
 
 
-# --------------------------------------------------
-# DEVICE LIST
-# --------------------------------------------------
+# ==================================================
+# DEVICE LIST AND DETAILS
+# ==================================================
 
 @app.route("/api/devices")
 @admin_login_required
-def devices():
-    with db() as conn:
+def list_devices():
+    with get_db() as conn:
         rows = conn.execute("""
             SELECT d.device_id, d.registered_at, d.token_updated_at,
                    COUNT(m.id) AS total_messages,
@@ -386,21 +464,20 @@ def devices():
     })
 
 
-# --------------------------------------------------
-# DEVICE DETAILS
-# --------------------------------------------------
-
 @app.route("/api/device/<device_id>")
 @admin_login_required
 def device_details(device_id):
-    with db() as conn:
+    with get_db() as conn:
         row = conn.execute("""
             SELECT device_id, registered_at, token_updated_at
             FROM devices WHERE device_id=?
         """, (device_id,)).fetchone()
 
     if not row:
-        return jsonify({"status": False, "message": "Device not found."}), 404
+        return jsonify({
+            "status": False,
+            "message": "Device not found."
+        }), 404
 
     return jsonify({
         "status": True,
@@ -409,54 +486,102 @@ def device_details(device_id):
     })
 
 
-# --------------------------------------------------
-# DEVICE TOKEN REGENERATION
-# --------------------------------------------------
+# ==================================================
+# REVEAL DEVICE TOKEN
+# ==================================================
+
+@app.route("/api/device/<device_id>/reveal-token", methods=["GET"])
+@admin_login_required
+def reveal_device_token(device_id):
+    with get_db() as conn:
+        row = conn.execute("""
+            SELECT token_enc FROM devices WHERE device_id=?
+        """, (device_id,)).fetchone()
+
+    if not row:
+        return jsonify({
+            "status": False,
+            "message": "Device not found."
+        }), 404
+
+    token = decrypt_value(row["token_enc"])
+
+    if not token:
+        return jsonify({
+            "status": False,
+            "message": "Token cannot be recovered. Regenerate this device token."
+        }), 409
+
+    response = jsonify({
+        "status": True,
+        "device_id": device_id,
+        "device_token": token
+    })
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+# ==================================================
+# REGENERATE DEVICE TOKEN
+# ==================================================
 
 @app.route("/api/device/<device_id>/rotate-token", methods=["POST"])
 @admin_login_required
 def rotate_device_token(device_id):
     token = secrets.token_urlsafe(32)
-    timestamp = now()
+    timestamp = current_time()
 
-    with db() as conn:
+    with get_db() as conn:
         cursor = conn.execute("""
             UPDATE devices
-            SET token_hash=?, token_updated_at=?
+            SET token_hash=?, token_enc=?, token_updated_at=?
             WHERE device_id=?
-        """, (hash_secret(token), timestamp, device_id))
+        """, (
+            hash_value(token),
+            encrypt_value(token),
+            timestamp,
+            device_id
+        ))
 
     if cursor.rowcount == 0:
-        return jsonify({"status": False, "message": "Device not found."}), 404
+        return jsonify({
+            "status": False,
+            "message": "Device not found."
+        }), 404
 
     return jsonify({
         "status": True,
         "device_id": device_id,
         "device_token": token,
-        "message": "New token generated. Save it now."
+        "message": "New token generated."
     })
 
 
-# --------------------------------------------------
+# ==================================================
 # RECEIVE DEVICE DATA
-# --------------------------------------------------
+# ==================================================
 
 @app.route("/<device_id>/data", methods=["POST"])
 @device_token_required
-def receive_data(device_id):
+def receive_device_data(device_id):
     message = read_message()
 
     if message is None or message == "":
-        return jsonify({"status": False, "message": "Empty request body."}), 400
+        return jsonify({
+            "status": False,
+            "message": "Empty request body."
+        }), 400
 
-    timestamp = now()
+    timestamp = current_time()
 
-    with db() as conn:
+    with get_db() as conn:
         cursor = conn.execute("""
             INSERT INTO device_messages(
                 device_id, message, content_type, received_at
             ) VALUES(?,?,?,?)
-        """, (device_id, message, request.content_type, timestamp))
+        """, (
+            device_id, message, request.content_type, timestamp
+        ))
 
     return jsonify({
         "status": True,
@@ -467,9 +592,9 @@ def receive_data(device_id):
     }), 201
 
 
-# --------------------------------------------------
+# ==================================================
 # ALL DEVICE DATA
-# --------------------------------------------------
+# ==================================================
 
 @app.route("/api/all-device-data")
 @admin_login_required
@@ -481,17 +606,19 @@ def all_device_data():
     except ValueError:
         limit = 1000
 
-    with db() as conn:
+    with get_db() as conn:
         if device_id:
             rows = conn.execute("""
                 SELECT id, device_id, message, content_type, received_at
-                FROM device_messages WHERE device_id=?
+                FROM device_messages
+                WHERE device_id=?
                 ORDER BY id DESC LIMIT ?
             """, (device_id, limit)).fetchall()
         else:
             rows = conn.execute("""
                 SELECT id, device_id, message, content_type, received_at
-                FROM device_messages ORDER BY id DESC LIMIT ?
+                FROM device_messages
+                ORDER BY id DESC LIMIT ?
             """, (limit,)).fetchall()
 
     return jsonify({
@@ -501,20 +628,23 @@ def all_device_data():
     })
 
 
-# --------------------------------------------------
-# EXISTING GENERAL STRING API
-# --------------------------------------------------
+# ==================================================
+# GENERAL STRING API
+# ==================================================
 
 @app.route("/api/post-string", methods=["POST"])
 def post_string():
     message = read_message()
 
     if message is None or message == "":
-        return jsonify({"status": False, "message": "Empty request body."}), 400
+        return jsonify({
+            "status": False,
+            "message": "Empty request body."
+        }), 400
 
-    timestamp = now()
+    timestamp = current_time()
 
-    with db() as conn:
+    with get_db() as conn:
         cursor = conn.execute("""
             INSERT INTO general_messages(message, content_type, received_at)
             VALUES(?,?,?)
@@ -531,52 +661,97 @@ def post_string():
 @app.route("/api/general-messages")
 @admin_login_required
 def general_messages():
-    with db() as conn:
+    with get_db() as conn:
         rows = conn.execute("""
             SELECT id, message, content_type, received_at
             FROM general_messages ORDER BY id DESC LIMIT 1000
         """).fetchall()
 
-    return jsonify({"status": True, "messages": [dict(r) for r in rows]})
+    return jsonify({
+        "status": True,
+        "messages": [dict(r) for r in rows]
+    })
 
 
-# --------------------------------------------------
-# ADMIN CREDENTIAL MANAGEMENT
-# --------------------------------------------------
+# ==================================================
+# ADMIN CREDENTIALS
+# ==================================================
 
 @app.route("/api/admin/credentials")
 @admin_login_required
 def admin_credentials():
-    return jsonify({
+    response = jsonify({
         "status": True,
         "admin_username": get_setting("admin_username"),
-        "admin_password": "Stored securely; cannot be retrieved.",
-        "admin_api_key": "Stored securely; cannot be retrieved.",
-        "admin_api_key_status": "Active"
+        "admin_api_key_available": bool(
+            get_setting("admin_api_key_enc")
+        )
     })
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.route("/api/admin/reveal-api-key")
+@admin_login_required
+def reveal_admin_api_key():
+    encrypted = get_setting("admin_api_key_enc")
+    key = decrypt_value(encrypted)
+
+    if not key:
+        return jsonify({
+            "status": False,
+            "message": "Existing key cannot be recovered. Generate a new key."
+        }), 409
+
+    response = jsonify({
+        "status": True,
+        "admin_api_key": key
+    })
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.route("/api/admin/rotate-api-key", methods=["POST"])
+@admin_login_required
+def rotate_admin_api_key():
+    new_key = secrets.token_urlsafe(48)
+
+    set_setting("admin_api_key_hash", hash_value(new_key))
+    set_setting("admin_api_key_enc", encrypt_value(new_key))
+
+    response = jsonify({
+        "status": True,
+        "message": "New Admin API key generated.",
+        "admin_api_key": new_key
+    })
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @app.route("/api/admin/change-username", methods=["POST"])
 @admin_login_required
-def change_username():
+def change_admin_username():
     data = request.get_json(silent=True) or {}
     username = str(data.get("username", "")).strip()
 
     if not username or len(username) > 100:
-        return jsonify({"status": False, "message": "Enter a valid username."}), 400
+        return jsonify({
+            "status": False,
+            "message": "Enter a valid username."
+        }), 400
 
     set_setting("admin_username", username)
 
     return jsonify({
         "status": True,
-        "message": "Admin username updated.",
+        "message": "Username updated.",
         "admin_username": username
     })
 
 
 @app.route("/api/admin/change-password", methods=["POST"])
 @admin_login_required
-def change_password():
+def change_admin_password():
     data = request.get_json(silent=True) or {}
     current = str(data.get("current_password", ""))
     new = str(data.get("new_password", ""))
@@ -584,38 +759,28 @@ def change_password():
     stored = get_setting("admin_password_hash")
 
     if not stored or not check_password_hash(stored, current):
-        return jsonify({"status": False, "message": "Current password is incorrect."}), 401
+        return jsonify({
+            "status": False,
+            "message": "Current password is incorrect."
+        }), 401
 
     if len(new) < 12:
         return jsonify({
             "status": False,
-            "message": "New password must contain at least 12 characters."
+            "message": "Password must contain at least 12 characters."
         }), 400
 
     set_setting("admin_password_hash", generate_password_hash(new))
 
     return jsonify({
         "status": True,
-        "message": "Admin password updated successfully."
+        "message": "Password updated successfully."
     })
 
 
-@app.route("/api/admin/rotate-api-key", methods=["POST"])
-@admin_login_required
-def rotate_admin_api_key():
-    new_key = secrets.token_urlsafe(48)
-    set_setting("admin_api_key_hash", hash_secret(new_key))
-
-    return jsonify({
-        "status": True,
-        "message": "New admin API key generated. Save it now.",
-        "admin_api_key": new_key
-    })
-
-
-# --------------------------------------------------
-# DASHBOARD PAGE
-# --------------------------------------------------
+# ==================================================
+# DASHBOARD HTML
+# ==================================================
 
 DASHBOARD_HTML = r"""
 <!DOCTYPE html>
@@ -628,68 +793,87 @@ DASHBOARD_HTML = r"""
 *{box-sizing:border-box}
 body{margin:0;background:#f1f5f9;color:#0f172a;font-family:Arial}
 header{background:#0f172a;color:white;padding:18px 24px;
-display:flex;justify-content:space-between;align-items:center;gap:12px}
-main{max-width:1450px;margin:auto;padding:20px}
+display:flex;justify-content:space-between;align-items:center}
+main{max-width:1500px;margin:auto;padding:20px}
 .panel,.card{background:white;border-radius:10px;padding:18px;
 margin-bottom:18px;box-shadow:0 2px 10px #0000000a}
 .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:14px}
 .card p{color:#64748b;margin:0 0 10px}
 .card h2{margin:0}
 h3{margin-top:0}
-input,select{padding:10px;border:1px solid #cbd5e1;border-radius:6px;
-margin:5px;max-width:100%}
-button{padding:10px 14px;border:0;border-radius:6px;cursor:pointer;
-background:#2563eb;color:white;margin:4px}
+input{padding:10px;border:1px solid #cbd5e1;border-radius:6px;margin:5px}
+button{padding:9px 12px;border:0;border-radius:6px;cursor:pointer;
+background:#2563eb;color:white;margin:3px}
 .danger{background:#dc2626}
 .green{background:#15803d}
 .gray{background:#475569}
 .tablewrap{overflow-x:auto}
-table{width:100%;border-collapse:collapse;min-width:700px}
+table{width:100%;border-collapse:collapse;min-width:750px}
 td,th{padding:11px;text-align:left;border-bottom:1px solid #e2e8f0;
 vertical-align:top}
 th{background:#f8fafc}
-pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:0;max-width:500px}
 .secret{font-family:monospace;overflow-wrap:anywhere}
-.notice{padding:12px;background:#fff7ed;border-radius:7px;color:#9a3412}
-#status{color:#64748b}
+.secretbox{display:flex;align-items:center;gap:5px;max-width:480px}
+.secretvalue{overflow-wrap:anywhere;word-break:break-all}
+.eye{background:#475569;min-width:38px;font-size:16px}
+.notice{padding:12px;background:#eff6ff;border-radius:7px;margin-top:12px}
+.muted{color:#64748b}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:0;max-width:500px}
 @media(max-width:600px){main{padding:10px}header{padding:14px}}
 </style>
 </head>
 <body>
+
 <header>
-<h2>Device Management</h2>
-<form method="post" action="/logout">
-<button class="danger">Logout</button>
-</form>
+<h2>Device Management Dashboard</h2>
+<form method="post" action="/logout"><button class="danger">Logout</button></form>
 </header>
 
 <main>
+
 <div class="cards">
 <div class="card"><p>Total Devices</p><h2 id="deviceCount">0</h2></div>
 <div class="card"><p>Total Device Messages</p><h2 id="messageCount">0</h2></div>
-<div class="card"><p>Last Dashboard Update</p><h2 id="updated" style="font-size:17px">--</h2></div>
+<div class="card"><p>Last Updated</p><h2 id="updated" style="font-size:17px">--</h2></div>
 </div>
 
 <section class="panel">
 <h3>Admin Credentials</h3>
-<p>Username: <b id="adminUsername">Loading...</b></p>
-<p>Dashboard password: <span class="secret">Stored securely (not displayed)</span></p>
-<p>Admin API key: <span class="secret">Stored securely (not displayed)</span></p>
-<button onclick="changeUsername()">Change Username</button>
-<button onclick="changePassword()">Change Password</button>
+
+<p>Admin Username</p>
+<div class="secretbox">
+<span id="adminUsername" class="secretvalue">Loading...</span>
+<button class="eye" onclick="changeUsername()">Edit</button>
+</div>
+
+<p>Admin API Key</p>
+<div class="secretbox">
+<span id="adminKey" class="secretvalue">••••••••••••••••</span>
+<button class="eye" id="adminEye" onclick="toggleAdminKey()">👁</button>
+</div>
+
 <button class="danger" onclick="rotateAdminKey()">Generate New Admin API Key</button>
+<button onclick="changePassword()">Change Admin Password</button>
 <div id="adminResult"></div>
 </section>
 
 <section class="panel">
-<h3>Registered Devices</h3>
+<h3>Registered Devices and Credentials</h3>
 <div class="tablewrap">
 <table>
-<thead><tr>
-<th>Device ID</th><th>Data URL</th><th>Registered</th>
-<th>Token Updated</th><th>Messages</th><th>Last Data</th><th>Credentials</th>
-</tr></thead>
-<tbody id="devices"><tr><td colspan="7">Loading...</td></tr></tbody>
+<thead>
+<tr>
+<th>Device ID</th>
+<th>Data URL</th>
+<th>Device Token</th>
+<th>Registered</th>
+<th>Token Updated</th>
+<th>Messages</th>
+<th>Last Received</th>
+<th>Action</th>
+</tr>
+</thead>
+<tbody id="devices"><tr><td colspan="8">Loading...</td></tr></tbody>
 </table>
 </div>
 </section>
@@ -697,13 +881,13 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:0;max-width:500px}
 <section class="panel">
 <h3>All Device Data</h3>
 <select id="filter" onchange="loadMessages()">
-<option value="">All devices</option>
+<option value="">All Devices</option>
 </select>
-<button onclick="loadMessages()">Refresh Data</button>
+<button onclick="loadMessages()">Refresh</button>
 <div class="tablewrap">
 <table>
 <thead><tr><th>ID</th><th>Device</th><th>Received</th><th>Data</th></tr></thead>
-<tbody id="messages"><tr><td colspan="4">Loading...</td></tr></tbody>
+<tbody id="messages"></tbody>
 </table>
 </div>
 </section>
@@ -713,34 +897,40 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:0;max-width:500px}
 <div class="tablewrap">
 <table>
 <thead><tr><th>ID</th><th>Received</th><th>Message</th></tr></thead>
-<tbody id="general"><tr><td colspan="3">Loading...</td></tr></tbody>
+<tbody id="general"></tbody>
 </table>
 </div>
 </section>
 
-<p id="status">Loading dashboard...</p>
+<p class="muted" id="status">Connecting...</p>
 </main>
 
 <script>
+const visibleDevices = new Set();
+let adminVisible = false;
+
 async function api(url, options={}) {
-    const response = await fetch(url, {
+    const response = await fetch(url,{
         credentials:"same-origin",
+        cache:"no-store",
         ...options,
-        headers: {
+        headers:{
             "Content-Type":"application/json",
-            ...(options.headers || {})
+            ...(options.headers||{})
         }
     });
-    if (response.status === 401) {
-        if (url.startsWith("/api/")) {
-            const data = await response.json();
-            throw new Error(data.message || "Unauthorized");
+
+    const data=await response.json();
+
+    if(response.status===401) {
+        if(url.startsWith("/api/")) {
+            throw new Error(data.message||"Unauthorized");
         }
         location.href="/login";
         throw new Error("Login required");
     }
-    const data=await response.json();
-    if(!response.ok) throw new Error(data.message || "Request failed");
+
+    if(!response.ok) throw new Error(data.message||"Request failed");
     return data;
 }
 
@@ -750,10 +940,10 @@ function cell(value) {
     return td;
 }
 
-function emptyRow(body, columns, message) {
+function emptyRow(body,count,message) {
     const tr=document.createElement("tr");
     const td=cell(message);
-    td.colSpan=columns;
+    td.colSpan=count;
     tr.appendChild(td);
     body.appendChild(tr);
 }
@@ -763,6 +953,27 @@ async function loadAdmin() {
     document.getElementById("adminUsername").textContent=r.admin_username;
 }
 
+async function toggleAdminKey() {
+    const box=document.getElementById("adminKey");
+    const button=document.getElementById("adminEye");
+
+    if(adminVisible) {
+        box.textContent="••••••••••••••••";
+        button.textContent="👁";
+        adminVisible=false;
+        return;
+    }
+
+    try {
+        const r=await api("/api/admin/reveal-api-key");
+        box.textContent=r.admin_api_key;
+        button.textContent="🙈";
+        adminVisible=true;
+    } catch(e) {
+        alert(e.message);
+    }
+}
+
 async function loadDevices() {
     const r=await api("/api/devices");
     document.getElementById("deviceCount").textContent=r.total_devices;
@@ -770,34 +981,61 @@ async function loadDevices() {
     const body=document.getElementById("devices");
     const filter=document.getElementById("filter");
     const old=filter.value;
+
     body.replaceChildren();
     filter.replaceChildren();
 
     const all=document.createElement("option");
     all.value="";
-    all.textContent="All devices";
+    all.textContent="All Devices";
     filter.appendChild(all);
 
     let total=0;
 
     for(const d of r.devices) {
-        total+=Number(d.total_messages);
+        total+=Number(d.total_messages||0);
+
         const tr=document.createElement("tr");
         tr.appendChild(cell(d.device_id));
         tr.appendChild(cell(d.data_url));
+
+        const tokenCell=document.createElement("td");
+        const tokenBox=document.createElement("div");
+        tokenBox.className="secretbox";
+
+        const tokenText=document.createElement("span");
+        tokenText.className="secretvalue";
+        tokenText.textContent=visibleDevices.has(d.device_id)
+            ? "Loading..." : "••••••••••••••";
+
+        const eye=document.createElement("button");
+        eye.className="eye";
+        eye.textContent=visibleDevices.has(d.device_id)?"🙈":"👁";
+        eye.title="Show or hide device token";
+        eye.onclick=()=>toggleDeviceToken(d.device_id,tokenText,eye);
+
+        tokenBox.append(tokenText,eye);
+        tokenCell.appendChild(tokenBox);
+        tr.appendChild(tokenCell);
+
         tr.appendChild(cell(d.registered_at));
         tr.appendChild(cell(d.token_updated_at));
         tr.appendChild(cell(d.total_messages));
         tr.appendChild(cell(d.last_received_at));
 
-        const td=document.createElement("td");
-        const btn=document.createElement("button");
-        btn.textContent="Regenerate Token";
-        btn.className="danger";
-        btn.onclick=()=>rotateDeviceToken(d.device_id);
-        td.appendChild(btn);
-        tr.appendChild(td);
+        const action=cell("");
+        const rotate=document.createElement("button");
+        rotate.className="danger";
+        rotate.textContent="Regenerate";
+        rotate.onclick=()=>rotateDeviceToken(d.device_id);
+        action.appendChild(rotate);
+        tr.appendChild(action);
+
         body.appendChild(tr);
+
+        if(visibleDevices.has(d.device_id)) {
+            revealDeviceToken(d.device_id,tokenText);
+        }
 
         const op=document.createElement("option");
         op.value=d.device_id;
@@ -806,8 +1044,117 @@ async function loadDevices() {
     }
 
     filter.value=old;
-    if(!r.devices.length) emptyRow(body,7,"No devices registered.");
+
+    if(!r.devices.length) emptyRow(body,8,"No devices registered.");
+
     document.getElementById("messageCount").textContent=total;
+}
+
+async function revealDeviceToken(id,element) {
+    try {
+        const r=await api(
+            "/api/device/"+encodeURIComponent(id)+"/reveal-token"
+        );
+        if(visibleDevices.has(id)) element.textContent=r.device_token;
+    } catch(e) {
+        element.textContent="Not available - regenerate token";
+        visibleDevices.delete(id);
+    }
+}
+
+async function toggleDeviceToken(id,element,button) {
+    if(visibleDevices.has(id)) {
+        visibleDevices.delete(id);
+        element.textContent="••••••••••••••";
+        button.textContent="👁";
+        return;
+    }
+
+    visibleDevices.add(id);
+    element.textContent="Loading...";
+    button.textContent="🙈";
+    await revealDeviceToken(id,element);
+}
+
+async function rotateDeviceToken(id) {
+    if(!confirm("Regenerate token for "+id+"? The old token will stop working.")) return;
+
+    try {
+        const r=await api(
+            "/api/device/"+encodeURIComponent(id)+"/rotate-token",
+            {method:"POST",body:"{}"}
+        );
+
+        visibleDevices.add(id);
+        await loadDevices();
+
+        alert(
+            "New token for "+id+":\n\n"+
+            r.device_token+
+            "\n\nCopy and update the device now."
+        );
+    } catch(e) {
+        alert(e.message);
+    }
+}
+
+async function rotateAdminKey() {
+    if(!confirm("Generate a new Admin API key? The old key will stop working.")) return;
+
+    try {
+        const r=await api("/api/admin/rotate-api-key",{
+            method:"POST",body:"{}"
+        });
+
+        document.getElementById("adminKey").textContent=r.admin_api_key;
+        document.getElementById("adminEye").textContent="🙈";
+        adminVisible=true;
+
+        alert(
+            "New Admin API key:\n\n"+
+            r.admin_api_key+
+            "\n\nCopy and save it securely."
+        );
+    } catch(e) {
+        alert(e.message);
+    }
+}
+
+async function changeUsername() {
+    const username=prompt("Enter new admin username:");
+    if(!username) return;
+
+    try {
+        await api("/api/admin/change-username",{
+            method:"POST",
+            body:JSON.stringify({username})
+        });
+        await loadAdmin();
+        alert("Admin username updated.");
+    } catch(e) {
+        alert(e.message);
+    }
+}
+
+async function changePassword() {
+    const current=prompt("Enter current admin password:");
+    if(current===null) return;
+
+    const next=prompt("Enter new password (minimum 12 characters):");
+    if(next===null) return;
+
+    try {
+        const r=await api("/api/admin/change-password",{
+            method:"POST",
+            body:JSON.stringify({
+                current_password:current,
+                new_password:next
+            })
+        });
+        alert(r.message);
+    } catch(e) {
+        alert(e.message);
+    }
 }
 
 async function loadMessages() {
@@ -824,13 +1171,16 @@ async function loadMessages() {
         tr.appendChild(cell(m.id));
         tr.appendChild(cell(m.device_id));
         tr.appendChild(cell(m.received_at));
-        const td=cell(m.message);
+
+        const td=cell("");
         const pre=document.createElement("pre");
         pre.textContent=m.message;
-        td.replaceChildren(pre);
+        td.appendChild(pre);
         tr.appendChild(td);
+
         body.appendChild(tr);
     }
+
     if(!r.messages.length) emptyRow(body,4,"No device data received.");
 }
 
@@ -838,6 +1188,7 @@ async function loadGeneral() {
     const r=await api("/api/general-messages");
     const body=document.getElementById("general");
     body.replaceChildren();
+
     for(const m of r.messages) {
         const tr=document.createElement("tr");
         tr.appendChild(cell(m.id));
@@ -845,98 +1196,39 @@ async function loadGeneral() {
         tr.appendChild(cell(m.message));
         body.appendChild(tr);
     }
+
     if(!r.messages.length) emptyRow(body,3,"No general messages.");
 }
 
-async function refresh() {
+async function refreshDashboard() {
     try {
         await loadAdmin();
         await loadDevices();
         await loadMessages();
         await loadGeneral();
+
         document.getElementById("updated").textContent=
             new Date().toLocaleTimeString();
+
         document.getElementById("status").textContent=
-            "Connected. Refreshes every 10 seconds.";
+            "Connected. Automatic refresh every 10 seconds.";
     } catch(e) {
-        document.getElementById("status").textContent="Error: "+e.message;
+        document.getElementById("status").textContent=
+            "Dashboard error: "+e.message;
     }
 }
 
-async function rotateDeviceToken(id) {
-    if(!confirm("Generate a new token for "+id+"? The old token will stop working.")) return;
-    try {
-        const r=await api("/api/device/"+encodeURIComponent(id)+"/rotate-token",
-            {method:"POST",body:"{}"});
-        showSecret("New device token for "+id, r.device_token);
-        await refresh();
-    } catch(e) { alert(e.message); }
-}
-
-async function rotateAdminKey() {
-    if(!confirm("Generate a new Admin API key? The old key will stop working.")) return;
-    try {
-        const r=await api("/api/admin/rotate-api-key",
-            {method:"POST",body:"{}"});
-        showSecret("New Admin API key",r.admin_api_key);
-    } catch(e) { alert(e.message); }
-}
-
-async function changeUsername() {
-    const username=prompt("Enter new admin username:");
-    if(!username) return;
-    try {
-        await api("/api/admin/change-username",{
-            method:"POST",body:JSON.stringify({username})
-        });
-        alert("Username updated.");
-        await loadAdmin();
-    } catch(e) { alert(e.message); }
-}
-
-async function changePassword() {
-    const current=prompt("Enter current admin password:");
-    if(current===null) return;
-    const next=prompt("Enter new password (at least 12 characters):");
-    if(next===null) return;
-    try {
-        const r=await api("/api/admin/change-password",{
-            method:"POST",
-            body:JSON.stringify({current_password:current,new_password:next})
-        });
-        alert(r.message);
-    } catch(e) { alert(e.message); }
-}
-
-function showSecret(title, secret) {
-    const box=document.createElement("div");
-    box.className="notice";
-    const heading=document.createElement("h3");
-    heading.textContent=title+" - copy and save now";
-    const value=document.createElement("p");
-    value.className="secret";
-    value.textContent=secret;
-    const copy=document.createElement("button");
-    copy.textContent="Copy";
-    copy.onclick=async()=>{
-        await navigator.clipboard.writeText(secret);
-        copy.textContent="Copied";
-    };
-    const close=document.createElement("button");
-    close.className="gray";
-    close.textContent="Close";
-    close.onclick=()=>box.remove();
-    box.append(heading,value,copy,close);
-    document.getElementById("adminResult").replaceChildren(box);
-}
-
-refresh();
-setInterval(refresh,10000);
+refreshDashboard();
+setInterval(refreshDashboard,10000);
 </script>
 </body>
 </html>
 """
 
+
+# ==================================================
+# LOCAL DEVELOPMENT
+# ==================================================
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=5000, debug=False)
